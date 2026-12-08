@@ -21,8 +21,12 @@ See [ACCESS_SETUP.md](ACCESS_SETUP.md) for adding viewers and locking down the s
 
 `docs/`, `chroma_db/`, `auth/` and all Excel/PDF/Word files are git-ignored. Hospital data must stay on approved servers.
 
-## Streamlit Community Cloud
+## Deploy on Streamlit Community Cloud
 
-- The app needs an Ollama server. Cloud cannot run one, so set `OLLAMA_BASE_URL` in the app's Secrets to a reachable Ollama server, or switch the LLM provider.
-- Cloud storage resets on restart, so put accounts in Secrets: run `python manage_users.py secrets` locally and paste the output into **App settings > Secrets**.
-- Files uploaded on Cloud and the document index are lost when the app restarts.
+1. On share.streamlit.io choose **New app**, repository `rachelimcb/my1strepo`, branch `claude/project-thread-xuu947`, main file `app2.py`.
+2. Under **Advanced settings > Secrets**, paste your `ANTHROPIC_API_KEY` and the accounts printed by `python manage_users.py secrets` (see `.streamlit/secrets.toml.example`).
+3. Deploy, sign in as admin, upload the Excel/PDF/Word files and click **Rebuild Document Index**.
+
+On Cloud the app uses Claude (Opus 5.5 for analysis and summaries, Haiku 5.5 for routing) and all-MiniLM-L6-v2 embeddings.
+Without an API key it falls back to local Ollama, so qb10 keeps working offline.
+Uploaded files and the document index are lost when the Cloud app restarts; accounts in Secrets are kept.

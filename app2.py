@@ -12,9 +12,9 @@ Executive features:
 
 Users: python manage_users.py add <username> --name "Full Name" --role admin|viewer
 
+LLM: Claude (Anthropic API) when ANTHROPIC_API_KEY is set in env/Secrets, otherwise local Ollama.
 Run:  streamlit run app2.py --server.address 0.0.0.0 --server.port 8501
-Deps: streamlit pandas numpy plotly openpyxl tabulate pypdf docx2txt
-      langchain-community langchain-text-splitters langchain-ollama langchain-chroma
+Deps: see requirements.txt
 """
 
 import hashlib
@@ -34,10 +34,10 @@ import plotly.graph_objects as go
 import streamlit as st
 from langchain_community.document_loaders import PyPDFDirectoryLoader, Docx2txtLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_chroma import Chroma
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnableLambda
 
 # =============================================================================
 # 1. Configuration
@@ -226,19 +226,96 @@ if not CURRENT_USER:  # belt and braces: never continue without a signed-in user
 IS_ADMIN = CURRENT_USER["role"] == "admin"
 
 
-DB_DIR = "./chroma_db"
 DOCS_DIR = "./docs"
 os.makedirs(DOCS_DIR, exist_ok=True)
 
-MODEL_NAME = "qwen2.5:7b"
-EMBED_MODEL = "nomic-embed-text"
-# Ollama server address: local by default; override with env var or secret OLLAMA_BASE_URL.
-try:
-    OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL") or st.secrets.get("OLLAMA_BASE_URL", "http://localhost:11434")
-except Exception:
-    OLLAMA_BASE_URL = "http://localhost:11434"
-embeddings = OllamaEmbeddings(model=EMBED_MODEL, base_url=OLLAMA_BASE_URL)
-llm = ChatOllama(model=MODEL_NAME, temperature=0, base_url=OLLAMA_BASE_URL)
+
+def _setting(name, default=None):
+    """Read a setting from environment variables first, then Streamlit secrets."""
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        return st.secrets.get(name, default)
+    except Exception:  # no secrets.toml present
+        return default
+
+
+# ---- LLM provider -------------------------------------------------------------------------
+# "claude": Anthropic API (used on Streamlit Community Cloud; key in Secrets as ANTHROPIC_API_KEY)
+# "ollama": local Ollama server (qb10 / laptop, fully offline)
+# Default: Claude when an API key is configured, otherwise Ollama.
+ANTHROPIC_API_KEY = _setting("ANTHROPIC_API_KEY")
+LLM_PROVIDER = str(_setting("LLM_PROVIDER", "claude" if ANTHROPIC_API_KEY else "ollama")).lower()
+
+if LLM_PROVIDER == "claude":
+    import anthropic
+    from langchain_community.embeddings import FastEmbedEmbeddings
+
+    CLAUDE_MODEL = _setting("CLAUDE_MODEL", "claude-opus-5-5")            # analysis code + executive summaries
+    CLAUDE_ROUTER_MODEL = _setting("CLAUDE_ROUTER_MODEL", "claude-haiku-5-5")  # one-word query routing
+    CLAUDE_EFFORT = _setting("CLAUDE_EFFORT", "medium")
+    EMBED_MODEL = _setting("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    MODEL_NAME = CLAUDE_MODEL
+    DB_DIR = "./chroma_db_claude"  # embeddings differ from Ollama's, so keep a separate index
+
+    @st.cache_resource(show_spinner=False)
+    def _anthropic_client():
+        return anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else anthropic.Anthropic()
+
+    @st.cache_resource(show_spinner="Loading embedding model...")
+    def _embeddings():
+        return FastEmbedEmbeddings(model_name=EMBED_MODEL)
+
+    _ROLE = {"system": "system", "human": "user", "ai": "assistant"}
+
+    def _claude_runnable(model, effort, max_tokens=16000):
+        """A LangChain step that sends the formatted prompt to Claude and returns the reply text."""
+        def call(prompt_value):
+            system_parts, messages = [], []
+            for m in prompt_value.to_messages():
+                role = _ROLE.get(m.type, "user")
+                if role == "system":
+                    system_parts.append(m.content)
+                else:
+                    messages.append({"role": role, "content": m.content})
+            if not messages:
+                messages = [{"role": "user", "content": "Proceed."}]
+            kwargs = dict(
+                model=model, max_tokens=max_tokens, messages=messages,
+                system="\n\n".join(system_parts) or anthropic.NOT_GIVEN,
+                output_config={"effort": effort},
+            )
+            try:
+                if model.startswith(("claude-opus-5", "claude-sonnet-5-5", "claude-fable")):
+                    # Server-side refusal fallback (routes a declined request to a fallback model).
+                    response = _anthropic_client().beta.messages.create(
+                        betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
+                else:
+                    response = _anthropic_client().messages.create(**kwargs)
+            except anthropic.AuthenticationError:
+                raise RuntimeError("Claude API key is missing or invalid. Check ANTHROPIC_API_KEY in Secrets.")
+            except anthropic.RateLimitError:
+                raise RuntimeError("Claude API rate limit reached. Please wait a moment and try again.")
+            except anthropic.APIConnectionError:
+                raise RuntimeError("Could not reach the Claude API. Check the network connection.")
+            if response.stop_reason == "refusal":
+                return "The model declined to answer this request. Please rephrase the question."
+            return "".join(b.text for b in response.content if b.type == "text")
+        return RunnableLambda(call)
+
+    embeddings = _embeddings()
+    llm = _claude_runnable(CLAUDE_MODEL, CLAUDE_EFFORT)
+    router_llm = _claude_runnable(CLAUDE_ROUTER_MODEL, "low", max_tokens=1024)
+else:
+    from langchain_ollama import ChatOllama, OllamaEmbeddings
+
+    MODEL_NAME = _setting("OLLAMA_MODEL", "qwen2.5:7b")
+    EMBED_MODEL = _setting("EMBED_MODEL", "nomic-embed-text")
+    OLLAMA_BASE_URL = _setting("OLLAMA_BASE_URL", "http://localhost:11434")
+    DB_DIR = "./chroma_db"
+    embeddings = OllamaEmbeddings(model=EMBED_MODEL, base_url=OLLAMA_BASE_URL)
+    llm = ChatOllama(model=MODEL_NAME, temperature=0, base_url=OLLAMA_BASE_URL)
+    router_llm = llm
 
 # Singapore public healthcare fiscal year runs 1 April - 31 March.
 # FY2025 = Apr 2025 - Mar 2026; Q1 = Apr-Jun.
@@ -856,7 +933,7 @@ def route_query(query: str, df: pd.DataFrame) -> str:
         ),
         ("human", "{query}"),
     ])
-    decision = (router_prompt | llm | StrOutputParser()).invoke(
+    decision = (router_prompt | router_llm | StrOutputParser()).invoke(
         {"query": query, "excel_cols": str(excel_cols)}
     ).strip().upper()
     for label in ["BOTH", "STRUCTURED", "UNSTRUCTURED"]:
@@ -1048,7 +1125,8 @@ def build_executive_pack(msg, filtered_df) -> bytes:
 # 10. Sidebar - sources, filters, routing mode
 # =============================================================================
 st.title("🏥 NTFGH Hybrid Planning Assistant")
-st.caption("Executive Q&A over Excel KPIs and planning documents · runs fully on-premise (Ollama)")
+st.caption("Executive Q&A over Excel KPIs and planning documents · "
+           + ("powered by Claude" if LLM_PROVIDER == "claude" else "runs fully on-premise (Ollama)"))
 
 with st.sidebar:
     st.markdown(f"👤 **{CURRENT_USER['name']}** · {'Administrator' if IS_ADMIN else 'Viewer'}")

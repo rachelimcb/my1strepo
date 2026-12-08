@@ -6,8 +6,10 @@ openpyxl
 tabulate
 pypdf
 docx2txt
+anthropic>=2.0
+fastembed
 langchain-core
 langchain-community
 langchain-text-splitters
-langchain-ollama
 langchain-chroma
+langchain-ollama

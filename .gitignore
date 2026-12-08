@@ -6,6 +6,7 @@ auth/
 # Hospital data and the vector index stay on the server
 docs/
 chroma_db/
+chroma_db_claude/
 *.xlsx
 *.xls
 *.pdf
