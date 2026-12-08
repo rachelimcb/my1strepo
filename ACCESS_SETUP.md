@@ -59,3 +59,24 @@ Then run `manage_users.py` as the service account (`sudo -u llmqa python manage_
 - Sign-ins, failed attempts and log-outs are written to `auth/access.log`.
 - Sessions expire after 8 hours. 5 failed attempts lock that username for 15 minutes.
 - Add `auth/` to `.gitignore` so the user file is never committed.
+
+## 4. Governance audit trail
+
+Every action is written to `auth/audit_log.jsonl` (override with the `NTFGH_AUDIT_LOG` environment variable):
+
+| Event | Recorded details |
+|---|---|
+| LOGIN, LOGIN_FAILED, LOGIN_LOCKED, LOGOUT, SESSION_END, SETUP_ADMIN | user, role, time, session id |
+| QUERY_SUBMITTED / QUERY_ANSWERED | question, routing mode and route, filters, model, sources cited (file + page / sheet), breaches found, seconds taken |
+| FILE_UPLOAD | file name, size, SHA-256 fingerprint, whether it replaced an existing file |
+| INDEX_REBUILD | files, pages and chunks indexed |
+| EXPORT_DOWNLOAD | Executive Pack file name, question and filters |
+| AUDIT_VIEW / AUDIT_EXPORT | who opened or downloaded the audit trail |
+
+Passwords are never logged.
+
+**Tamper evidence:** each record stores the SHA-256 hash of the previous one (a hash chain). If anyone edits, deletes or reorders a past entry, the integrity check in the admin view turns red and names the first broken record.
+
+**Viewing:** sign in as admin and switch on **🛡️ Show audit trail** in the sidebar. You can filter by user, event and period, and download a CSV view or the full signed `.jsonl` file.
+
+**Retention:** on qb10 the file grows indefinitely. Back it up with the rest of the server and make it read-only to everyone except the service account (`chmod 600`). On Streamlit Community Cloud the file is reset whenever the app restarts, so download it regularly. Every record is also printed to the app's logs (Manage app > logs) as a second copy.

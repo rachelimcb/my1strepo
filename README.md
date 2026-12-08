@@ -4,7 +4,8 @@ A Streamlit app for senior management to ask questions about hospital planning a
 It answers from Excel KPI tables and PDF/Word planning documents, using a local LLM through Ollama (qwen2.5:7b) and a Chroma vector index.
 
 Features: KPI scorecards, Department / Fiscal Year / Quarter filters, target variance with breach highlighting,
-a one-click Executive Pack (.xlsx), an audit and citation trail with page numbers, and a login with admin and viewer roles.
+a one-click Executive Pack (.xlsx), an audit and citation trail with page numbers, a login with admin and viewer roles,
+and a tamper-evident governance audit log of sign-ins, questions, uploads and exports (admin view in the sidebar).
 
 ## Run locally (qb10 or Windows)
 

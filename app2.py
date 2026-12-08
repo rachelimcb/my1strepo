@@ -9,6 +9,8 @@ Executive features:
   4. One-click Executive Pack export (.xlsx, multi-sheet)
   5. Audit & citation drawer (file names, Page X, Excel sheet sources)
   6. Login gate: named users only; role "admin" manages sources, role "viewer" asks questions
+  7. Governance audit trail: hash-chained log of sign-ins, questions, uploads, index rebuilds
+     and exports, with an admin-only viewer, integrity check and export
 
 Users: python manage_users.py add <username> --name "Full Name" --role admin|viewer
 
@@ -24,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime
 
@@ -64,7 +67,7 @@ WIDE = {"width": "stretch"} if _ST_VER >= (1, 50) else {"use_container_width": T
 # Accounts live in a JSON file OUTSIDE the code, with PBKDF2-SHA256 salted password hashes.
 # Manage them with:  python manage_users.py add <username> --name "Full Name" --role viewer|admin
 AUTH_FILE = os.environ.get("NTFGH_AUTH_FILE", "./auth/users.json")
-ACCESS_LOG = os.environ.get("NTFGH_ACCESS_LOG", "./auth/access.log")
+AUDIT_LOG = os.environ.get("NTFGH_AUDIT_LOG", "./auth/audit_log.jsonl")
 MAX_FAILED_LOGINS = 5
 LOCKOUT_MINUTES = 15
 SESSION_HOURS = 8
@@ -102,13 +105,95 @@ def _verify_password(password: str, record: dict) -> bool:
         return False
 
 
-def _log_access(event: str, username: str):
+# ---- Governance audit trail ------------------------------------------------------------------
+# Append-only JSON Lines file. Every record carries the SHA-256 hash of the previous record
+# (a hash chain), so any edit or deletion of past entries is detected by verify_audit_chain().
+# Each record is also printed to the server console / Streamlit Cloud logs as a second copy.
+GENESIS_HASH = "0" * 64
+
+
+@st.cache_resource(show_spinner=False)
+def _audit_state():
+    """Shared by all sessions: a write lock and the hash of the last record."""
+    last = GENESIS_HASH
     try:
-        os.makedirs(os.path.dirname(ACCESS_LOG) or ".", exist_ok=True)
-        with open(ACCESS_LOG, "a", encoding="utf-8") as fh:
-            fh.write(f"{datetime.now().isoformat(timespec='seconds')}\t{event}\t{username}\n")
-    except OSError:
+        with open(AUDIT_LOG, "rb") as fh:
+            lines = fh.read().splitlines()
+        if lines:
+            last = json.loads(lines[-1]).get("hash", GENESIS_HASH)
+    except (FileNotFoundError, ValueError):
         pass
+    return {"lock": threading.Lock(), "last": last}
+
+
+def _record_hash(record: dict) -> str:
+    body = {k: v for k, v in record.items() if k != "hash"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def _session_id() -> str:
+    return st.session_state.setdefault("_audit_sid", secrets.token_hex(4))
+
+
+def audit_event(event: str, details: dict = None, user: dict = None, username: str = None, outcome: str = "OK"):
+    """Write one tamper-evident audit record. Never raises: auditing must not break the app."""
+    try:
+        u = user or st.session_state.get("auth_user") or {}
+        state = _audit_state()
+        with state["lock"]:
+            record = {
+                "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "user": username or u.get("username", "-"),
+                "role": u.get("role", "-"),
+                "session": _session_id(),
+                "event": event,
+                "outcome": outcome,
+                "details": details or {},
+                "prev_hash": state["last"],
+            }
+            record["hash"] = _record_hash(record)
+            os.makedirs(os.path.dirname(os.path.abspath(AUDIT_LOG)), exist_ok=True)
+            line = json.dumps(record, ensure_ascii=False, default=str)
+            with open(AUDIT_LOG, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            state["last"] = record["hash"]
+        print(f"AUDIT {line}", flush=True)
+    except Exception as e:  # pragma: no cover
+        print(f"AUDIT-WRITE-FAILED {event}: {e}", flush=True)
+
+
+def read_audit_log() -> pd.DataFrame:
+    try:
+        with open(AUDIT_LOG, encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh if l.strip()]
+    except FileNotFoundError:
+        rows = []
+    return pd.DataFrame(rows)
+
+
+def verify_audit_chain():
+    """Return (ok, records_checked, message)."""
+    prev, n = GENESIS_HASH, 0
+    try:
+        with open(AUDIT_LOG, encoding="utf-8") as fh:
+            for n, line in enumerate((l for l in fh if l.strip()), start=1):
+                rec = json.loads(line)
+                if rec.get("prev_hash") != prev:
+                    return False, n, f"Record {n} does not link to the record before it (deleted or reordered entries)."
+                if _record_hash(rec) != rec.get("hash"):
+                    return False, n, f"Record {n} was modified after it was written."
+                prev = rec["hash"]
+    except FileNotFoundError:
+        return True, 0, "No audit records yet."
+    except ValueError:
+        return False, n + 1, f"Record {n + 1} is not valid JSON (file was edited)."
+    return True, n, f"All {n} records intact."
+
+
+def _log_access(event: str, username: str, outcome: str = "OK"):
+    audit_event(event, username=username, outcome=outcome)
 
 
 @st.cache_resource(show_spinner=False)
@@ -185,6 +270,7 @@ def require_login() -> dict:
         if current and current.get("active", True) and not expired:
             user["role"] = current.get("role", "viewer")  # role changes apply immediately
             return user
+        audit_event("SESSION_END", {"reason": "expired" if expired else "account removed or disabled"}, user=user)
         st.session_state.pop("auth_user", None)
         st.session_state.pop("messages", None)
 
@@ -195,7 +281,8 @@ def require_login() -> dict:
     _, mid, _ = st.columns([1, 1.2, 1])
     with mid, st.form("login", clear_on_submit=False):
         st.subheader("Sign in")
-        st.caption("Restricted pilot. Access is limited to named management users.")
+        st.caption("Restricted pilot. Access is limited to named management users. "
+                   "All activity is recorded in an audit trail.")
         username = st.text_input("Username").strip().lower()
         password = st.text_input("Password", type="password")
         submitted = st.form_submit_button("Sign in", type="primary", **WIDE)
@@ -203,18 +290,18 @@ def require_login() -> dict:
         record = users.get(username)
         if _locked_out(username):
             st.error(f"Too many failed attempts. Try again in {LOCKOUT_MINUTES} minutes.")
-            _log_access("LOCKED", username)
+            _log_access("LOGIN_LOCKED", username, outcome="DENIED")
         elif record and record.get("active", True) and _verify_password(password, record):
             _failed_logins().pop(username, None)
             st.session_state["auth_user"] = {
                 "username": username, "name": record.get("name", username),
                 "role": record.get("role", "viewer"), "login_at": time.time(),
             }
-            _log_access("LOGIN", username)
+            audit_event("LOGIN", {"display_name": record.get("name", username)}, user=st.session_state["auth_user"])
             st.rerun()
         else:
             _failed_logins().setdefault(username, []).append(time.time())
-            _log_access("FAILED", username)
+            _log_access("LOGIN_FAILED", username, outcome="DENIED")
             st.error("Incorrect username or password.")
     st.stop()
 
@@ -909,6 +996,8 @@ def ingest_unstructured_docs():
         Chroma.from_documents(chunks, embeddings, persist_directory=DB_DIR)
         get_vectorstore.clear()
         st.success(f"Indexed {len(chunks)} chunks from {len(docs)} document pages!")
+        audit_event("INDEX_REBUILD", {"chunks": len(chunks), "pages": len(docs),
+                                      "files": sorted({c.metadata.get("file_name") for c in chunks})})
 
 
 # =============================================================================
@@ -1146,14 +1235,84 @@ if IS_ADMIN:  # only the administrator can change the knowledge base
             saved = st.session_state.setdefault("saved_uploads", set())
             new_files = [f for f in uploaded_files if (f.name, f.size) not in saved]
             for file in new_files:
-                with open(os.path.join(DOCS_DIR, os.path.basename(file.name)), "wb") as fh:
+                dest = os.path.join(DOCS_DIR, os.path.basename(file.name))
+                replaced = os.path.exists(dest)
+                with open(dest, "wb") as fh:
                     fh.write(file.getbuffer())
                 saved.add((file.name, file.size))
+                audit_event("FILE_UPLOAD", {
+                    "file": os.path.basename(file.name), "bytes": file.size, "replaced_existing": replaced,
+                    "sha256": hashlib.sha256(file.getbuffer()).hexdigest(),
+                })
             if new_files:
                 st.info("Files saved. Click 'Rebuild Document Index' for PDFs/DOCX.")
 
         if st.button("Rebuild Document Index", **WIDE):
             ingest_unstructured_docs()
+
+def render_audit_console():
+    """Admin-only governance view of the audit trail."""
+    st.subheader("🛡️ Governance Audit Trail")
+    ok, n, message = verify_audit_chain()
+    (st.success if ok else st.error)(f"Integrity check: {message}", icon="✅" if ok else "⚠️")
+    if LLM_PROVIDER == "claude":
+        st.caption("On Streamlit Community Cloud this file is reset when the app restarts. Download it "
+                   "regularly; every record is also copied to the app's console logs.")
+    log = read_audit_log()
+    if log.empty:
+        st.info("No audit records yet.")
+        return
+    log["time"] = pd.to_datetime(log["ts"], errors="coerce", utc=True).dt.tz_convert(None)
+    log["details"] = log["details"].map(lambda d: json.dumps(d, ensure_ascii=False) if isinstance(d, dict) else str(d))
+
+    c1, c2, c3 = st.columns(3)
+    users_sel = c1.multiselect("User", sorted(log["user"].unique()))
+    events_sel = c2.multiselect("Event", sorted(log["event"].unique()))
+    days = c3.selectbox("Period", ["Last 24 hours", "Last 7 days", "Last 30 days", "All"], index=1)
+    view = log
+    if users_sel:
+        view = view[view["user"].isin(users_sel)]
+    if events_sel:
+        view = view[view["event"].isin(events_sel)]
+    if days != "All":
+        hours = {"Last 24 hours": 24, "Last 7 days": 168, "Last 30 days": 720}[days]
+        view = view[view["time"] >= pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(hours=hours)]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Records shown", f"{len(view):,}")
+    m2.metric("Active users", view["user"].nunique())
+    m3.metric("Questions asked", int((view["event"] == "QUERY_SUBMITTED").sum()))
+    m4.metric("Failed / locked sign-ins", int(view["event"].isin(["LOGIN_FAILED", "LOGIN_LOCKED"]).sum()))
+
+    cols = ["ts", "user", "role", "event", "outcome", "details", "session", "hash"]
+    st.dataframe(view.sort_values("ts", ascending=False)[cols], hide_index=True, **WIDE,
+                 column_config={"details": st.column_config.TextColumn(width="large"),
+                                "hash": st.column_config.TextColumn("record hash", width="small")})
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    d1, d2 = st.columns(2)
+    d1.download_button("⬇️ Download filtered view (.csv)", view[cols].to_csv(index=False).encode("utf-8"),
+                       file_name=f"NTFGH_audit_{stamp}.csv", mime="text/csv", **WIDE,
+                       on_click=audit_event, args=("AUDIT_EXPORT", {"format": "csv", "records": len(view)}))
+    with open(AUDIT_LOG, "rb") as fh:
+        raw = fh.read()
+    d2.download_button("⬇️ Download full signed log (.jsonl)", raw, file_name=f"NTFGH_audit_{stamp}.jsonl",
+                       mime="application/json", **WIDE,
+                       on_click=audit_event, args=("AUDIT_EXPORT", {"format": "jsonl", "records": n,
+                                                                    "chain_ok": ok}))
+
+
+if IS_ADMIN:
+    with st.sidebar:
+        st.divider()
+        show_audit = st.toggle("🛡️ Show audit trail", key="show_audit")
+    if show_audit:
+        if not st.session_state.get("_audit_viewed"):
+            audit_event("AUDIT_VIEW")
+            st.session_state["_audit_viewed"] = True
+        render_audit_console()
+        st.stop()
+    st.session_state["_audit_viewed"] = False
 
 raw_kpi = load_excel_kpis(DOCS_DIR, docs_signature(DOCS_DIR))
 df_all, dims = prepare_kpi_frame(raw_kpi)
@@ -1237,6 +1396,9 @@ def render_assistant(msg, idx):
             file_name=f"NTFGH_Executive_Pack_{msg.get('stamp', idx)}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=f"export_{idx}",
+            on_click=audit_event,
+            args=("EXPORT_DOWNLOAD", {"file": f"NTFGH_Executive_Pack_{msg.get('stamp', idx)}.xlsx",
+                                      "question": msg.get("question", ""), "filters": msg.get("filters_text")}),
         )
 
 
@@ -1254,6 +1416,9 @@ if user_query := st.chat_input("Ask about KPI trends, department stats, targets,
     st.session_state.messages.append({"role": "user", "content": user_query})
     with st.chat_message("user"):
         st.write(user_query)
+
+    query_started = time.time()
+    audit_event("QUERY_SUBMITTED", {"question": user_query, "routing_mode": routing_choice, "filters": filters_text})
 
     with st.chat_message("assistant"):
         forced = ROUTING_OPTIONS[routing_choice]
@@ -1346,4 +1511,12 @@ if user_query := st.chat_input("Ask about KPI trends, department stats, targets,
             msg["export_bytes"] = None
 
         st.session_state.messages.append(msg)
+        audit_event("QUERY_ANSWERED", {
+            "question": user_query, "route": route, "routing_mode": routing_choice, "filters": filters_text,
+            "model": MODEL_NAME, "seconds": round(time.time() - query_started, 1),
+            "excel_rows_in_scope": int(len(df_kpi)),
+            "sources": [f"{a['Source']} | {a['Location']}" for a in msg["audit"]],
+            "breaches": int(breach_mask(result_df).sum()) if isinstance(result_df, pd.DataFrame) else 0,
+            "analytics_error": bool(structured_ran and result_df is None),
+        })
         render_assistant(msg, len(st.session_state.messages) - 1)
